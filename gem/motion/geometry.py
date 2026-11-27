@@ -74,16 +74,19 @@ class MotionGeometry(nn.Module):
         """Shared triangle indices on CPU; initializes the runtime if needed."""
         return self.body_model.runtime.faces.detach().cpu()
 
-    def iter_chunks(self, parameters):
+    def iter_chunks(self, parameters, *, include_transforms=False):
         """Yield ``(start, {vertices:CPU[B,C,V,3], joints:CPU[B,C,77,3]})``.
 
         Flattening each pose chunk to independent frames preserves the original
         rendering adapter's per-frame shape behavior, including avgbeta=False.
+        ``include_transforms`` additionally returns the runtime FK transforms as
+        ``transforms:CPU[B,C,78,4,4]``; callers that only need joints pay no cost.
         """
         root = parameters["global_orient"]
         if root.ndim != 3 or root.shape[-1] != 3:
             raise ValueError("Motion geometry requires global_orient shaped (B,T,3)")
         batch, length = root.shape[:2]
+        names = ("vertices", "joints", "transforms") if include_transforms else ("vertices", "joints")
         for start in range(0, length, self.chunk_size):
             stop = min(start + self.chunk_size, length)
             count = stop - start
@@ -110,9 +113,14 @@ class MotionGeometry(nn.Module):
                     apply_correctives=self.apply_correctives,
                     repose_to_bind_pose=True,
                 )
+                for name in names:
+                    if output[name] is None:
+                        raise ValueError(f"SOMA runtime did not return {name}")
                 chunk = {
-                    name: output[name].reshape(batch, count, -1, 3).detach().cpu()
-                    for name in ("vertices", "joints")
+                    name: output[name].reshape(batch, count, *output[name].shape[1:])
+                    .detach()
+                    .cpu()
+                    for name in names
                 }
                 del output, values
             yield start, chunk
