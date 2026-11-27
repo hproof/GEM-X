@@ -1,6 +1,7 @@
-"""把保存的 Motion 预测导出为 Unity 可逐帧查看的姿态 JSON。
+"""把视频批量转成 Motion 结果，并生成 Unity 使用的 clip.json。
 
-默认流程只生成 Motion 的 ``.pt``；JSON 是手动导出的辅助数据，不对视频重新推理。
+``run`` 推理后直接写出 Unity 烘焙用的 ``clip.json``，``.pt`` 保留在本地；
+逐帧查看用 JSON 由 ``export`` 手动导出。
 """
 
 from __future__ import annotations
@@ -39,6 +40,9 @@ COORDINATES = {
 DEFAULT_FPS = 30.0
 _JOINTS = 77
 _SOURCE_JOINTS = 78
+CLIP_FORMAT = "gemx_unity_anim_clip_v1"
+UNITY_WORLD_BASIS = np.diag([1.0, 1.0, -1.0])
+_CLIP_REFERENCE_JOINTS = ("Hips", "Head", "LeftLeg", "RightLeg")
 
 
 def _repo_root():
@@ -150,6 +154,227 @@ def build_frame_document(posed_transforms, reference_transforms, names, parents,
             for index, name in enumerate(names)
         ],
     }
+
+
+def _rounded(values, digits=6):
+    flat = np.asarray(values, dtype=np.float64).reshape(-1)
+    return [round(float(value), digits) for value in flat]
+
+
+def convert_world_frame(posed_transforms, reference_transforms):
+    """把世界空间 SOMA 变换转换为 Unity 左手、Y 向上的坐标。
+
+    世界参数本身 Y 向上；换基只翻转 Z 轴，不做相机空间的正立校正。
+    """
+    posed = _validate_transforms(posed_transforms, _SOURCE_JOINTS)[1:]
+    reference = _validate_transforms(reference_transforms, _SOURCE_JOINTS)[1:]
+    basis = UNITY_WORLD_BASIS
+    rotations = []
+    for rotation in (reference[:, :3, :3], posed[:, :3, :3]):
+        values = basis @ rotation @ basis
+        quaternion = Rotation.from_matrix(values).as_quat(canonical=True)
+        quaternion /= np.linalg.norm(quaternion, axis=1, keepdims=True)
+        rotations.append(quaternion)
+    return {
+        "reference_world_rotation": rotations[0],
+        "posed_world_rotation": rotations[1],
+        "reference_world_position": reference[:, :3, 3] @ basis,
+        "posed_world_position": posed[:, :3, 3] @ basis,
+        "hips_world_position": posed[0, :3, 3] @ basis,
+    }
+
+
+def build_clip_payload(
+    reference_rotation,
+    posed_rotations,
+    hips_positions,
+    reference_positions,
+    names,
+    parents,
+    fps,
+    source,
+):
+    """生成 Unity 烘焙使用的 clip 数据；数组拍平以便 JsonUtility 解析。"""
+    names = [str(name) for name in names]
+    parents = [int(parent) for parent in parents]
+    _check_hierarchy(names, parents)
+    fps = float(fps)
+    if not np.isfinite(fps) or fps <= 0:
+        raise ValueError("帧率必须是有限正数")
+    reference = np.asarray(reference_rotation, dtype=np.float64)
+    posed = np.asarray(posed_rotations, dtype=np.float64)
+    hips = np.asarray(hips_positions, dtype=np.float64)
+    if reference.shape != (_JOINTS, 4):
+        raise ValueError("参考旋转必须为 77×4")
+    if posed.ndim != 3 or posed.shape[1:] != (_JOINTS, 4):
+        raise ValueError("预测旋转必须为帧数×77×4")
+    if hips.shape != (posed.shape[0], 3):
+        raise ValueError("Hips 位置必须为帧数×3")
+    for label, values in (("参考旋转", reference), ("预测旋转", posed), ("Hips 位置", hips)):
+        if not np.isfinite(values).all():
+            raise ValueError(f"{label}包含非有限数值")
+    if not np.allclose(np.linalg.norm(reference, axis=1), 1.0, atol=2e-4):
+        raise ValueError("参考旋转四元数未归一化")
+    if not np.allclose(np.linalg.norm(posed, axis=2), 1.0, atol=2e-4):
+        raise ValueError("预测旋转四元数未归一化")
+    positions = {}
+    for name in _CLIP_REFERENCE_JOINTS:
+        value = reference_positions.get(name)
+        if value is None:
+            raise ValueError(f"缺少校准参考位置：{name}")
+        value = np.asarray(value, dtype=np.float64).reshape(-1)
+        if value.shape != (3,) or not np.isfinite(value).all():
+            raise ValueError(f"校准参考位置无效：{name}")
+        positions[name] = _rounded(value)
+    return {
+        "format": CLIP_FORMAT,
+        "fps": round(fps, 6),
+        "frame_count": int(posed.shape[0]),
+        "joint_names": names,
+        "parent_indices": parents,
+        "reference_world_rotations": _rounded(reference),
+        "posed_world_rotations": _rounded(posed),
+        "hips_world_positions": _rounded(hips),
+        "reference_positions": positions,
+        "source": source,
+    }
+
+
+def select_world_parameters(result, *, require_postprocessed=False):
+    """返回世界空间参数和后处理状态。"""
+    processed = bool(result.get("postprocessing"))
+    if require_postprocessed and not processed:
+        raise ValueError("输入 .pt 没有后处理结果；请先执行接触/IK 修正")
+    parameters = result.get("pred_soma_params_global")
+    if not isinstance(parameters, dict) or "body_pose" not in parameters:
+        raise ValueError("输入 .pt 缺少 pred_soma_params_global")
+    return parameters, processed
+
+
+def _clip_is_current(path):
+    """clip.json 存在、可解析且格式为当前版本。"""
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(payload, dict) and payload.get("format") == CLIP_FORMAT
+
+
+def _clip_geometry(soma_assets, device):
+    """构造转换 clip 所需的 SOMA 几何与关节拓扑。"""
+    from gem.motion.geometry import MotionGeometry
+
+    geometry = MotionGeometry(
+        soma_assets, device=device, chunk_size=64, lod="xlo", apply_correctives=False
+    )
+    names, parents = joint_topology(geometry)
+    indices = {name: index for index, name in enumerate(names)}
+    for name in _CLIP_REFERENCE_JOINTS:
+        if name not in indices:
+            raise ValueError(f"骨架缺少校准关节：{name}")
+    return geometry, names, parents, indices
+
+
+def build_clip_from_result(result, geometry, names, parents, indices, *, label=""):
+    """把单段 Motion 结果转换为 Unity 烘焙用的 clip payload。"""
+    parameters, processed = select_world_parameters(result)
+    meta = _result_source(result)
+    reference = reference_transforms(geometry, parameters)
+    reference_rotation = None
+    reference_positions = None
+    posed_frames = []
+    hips_positions = []
+    index = 0
+    for _, chunk in geometry.iter_chunks(parameters, include_transforms=True):
+        transforms = chunk["transforms"][0].numpy()
+        joints = chunk["joints"][0].numpy()
+        error = float(np.abs(transforms[:, 1:, :3, 3] - joints).max())
+        if error > 1e-4:
+            raise ValueError(f"{label}第 {index} 帧重建误差 {error:.6f} 米，超过 1e-4")
+        for frame_transforms in transforms:
+            converted = convert_world_frame(frame_transforms, reference)
+            if reference_rotation is None:
+                reference_rotation = converted["reference_world_rotation"]
+                reference_positions = {
+                    name: converted["reference_world_position"][indices[name]]
+                    for name in _CLIP_REFERENCE_JOINTS
+                }
+            posed_frames.append(converted["posed_world_rotation"])
+            hips_positions.append(converted["hips_world_position"])
+            index += 1
+    expected = int(np.asarray(_as_numpy(result["length"]).reshape(-1)[0]))
+    if index != expected:
+        raise ValueError(f"{label}导出 {index} 帧，与 .pt 的 {expected} 帧不一致")
+    fps = float(result.get("sampling_fps") or DEFAULT_FPS)
+    source = {
+        "video": meta["path"],
+        "model": meta["model"],
+        "postprocessed": processed,
+    }
+    payload = build_clip_payload(
+        reference_rotation,
+        np.stack(posed_frames),
+        np.stack(hips_positions),
+        reference_positions,
+        names,
+        parents,
+        fps,
+        source,
+    )
+    return payload, processed
+
+
+def export_clip_job(
+    job,
+    *,
+    videos=None,
+    device="cuda",
+    postprocess=False,
+    soma_assets=None,
+    output_root=None,
+):
+    """把已有 .pt 转成 Unity 烘焙使用的 clip.json；不重新推理。"""
+    if postprocess:
+        from .postprocess import postprocess_motion_result
+
+    job = Path(job)
+    motion_dir = job / "motion"
+    selected = discover_videos(job, videos)
+    missing = [video.name for video in selected if not (motion_dir / f"{video.stem}.pt").is_file()]
+    if missing:
+        raise FileNotFoundError("缺少 Motion 产物：" + "、".join(missing))
+    soma_assets = Path(soma_assets or (_repo_root() / "assets" / "soma"))
+    if not soma_assets.is_dir():
+        raise FileNotFoundError(f"SOMA 资产目录不存在：{soma_assets}")
+    output_root = Path(output_root or (job / "clip"))
+    output_root.mkdir(parents=True, exist_ok=True)
+
+    geometry, names, parents, indices = _clip_geometry(soma_assets, device)
+
+    entries = []
+    for video in selected:
+        pt_path = motion_dir / f"{video.stem}.pt"
+        result = load_result(pt_path)
+        if postprocess and not result.get("postprocessing"):
+            result = postprocess_motion_result(
+                result, soma_assets=str(soma_assets), device=device
+            )
+        payload, processed = build_clip_from_result(
+            result, geometry, names, parents, indices, label=video.name
+        )
+        clip_path = output_root / f"{video.stem}.clip.json"
+        size = _write_json(clip_path, payload, compact=True)
+        entries.append(
+            {
+                "file": video.name,
+                "clip": str(clip_path),
+                "frames": payload["frame_count"],
+                "fps": payload["fps"],
+                "bytes": size,
+                "postprocessed": processed,
+            }
+        )
+    return entries
 
 
 def merge_overview_entries(previous_entries, new_entries):
@@ -654,7 +879,7 @@ def run_job(
     camera_mode="static",
     soma_assets=None,
 ):
-    """为每段视频生成 .pt；已存在且已后处理的产物默认跳过。"""
+    """为每段视频推理生成 .pt，并写出 Unity 使用的 clip.json。"""
     from .pose_environment import collect_environment
 
     job = Path(job)
@@ -679,52 +904,98 @@ def run_job(
 
     records = []
     failed = False
+    clip_dir = job / "clip"
+    clip_geometry = None
     for video in selected:
         pt_path = motion_dir / f"{video.stem}.pt"
+        clip_path = clip_dir / f"{video.stem}.clip.json"
         log_path = motion_dir / f"{video.stem}.log"
-        record = {"file": video.name, "pt": f"motion/{video.stem}.pt"}
+        record = {
+            "file": video.name,
+            "pt": f"motion/{video.stem}.pt",
+            "clip": f"clip/{video.stem}.clip.json",
+        }
         started = time.perf_counter()
+
+        metadata = None
+        pt_ready = False
         if pt_path.is_file() and not force:
             try:
                 metadata = _pt_metadata(pt_path)
             except ValueError:
                 metadata = None
-            if metadata is not None and metadata["postprocessed"]:
+            pt_ready = bool(metadata and metadata["postprocessed"])
+
+        if not force and _clip_is_current(clip_path):
+            record["status"] = "cached"
+            record["clip_status"] = "cached"
+            record["clip_bytes"] = clip_path.stat().st_size
+            record["inference_seconds"] = 0.0
+            record["sampled_gpu_memory_mib"] = None
+            if metadata is not None:
                 record.update(metadata)
                 record["camera_mode"] = camera_mode
-                record["status"] = "cached"
-                record["inference_seconds"] = 0.0
-                record["sampled_gpu_memory_mib"] = None
+            records.append(record)
+            print(f"已存在 clip.json，跳过：{clip_path}", flush=True)
+            continue
+
+        needs_inference = not pt_ready
+        if needs_inference:
+            command = _inference_command(video, config, pt_path, soma_assets, device)
+            code, peak = _run_with_logging(
+                command, cwd=repo_root, env=environment, log_path=log_path, device=device
+            )
+            seconds = time.perf_counter() - started
+            record["inference_seconds"] = round(seconds, 2)
+            record["sampled_gpu_memory_mib"] = peak
+            record["log"] = f"motion/{video.stem}.log"
+            if code != 0:
+                record["status"] = "failed"
+                record["error"] = f"推理进程退出码 {code}，详见 {log_path}"
+                failed = True
                 records.append(record)
-                print(f"已存在修正后的产物，跳过：{pt_path}", flush=True)
+                print(record["error"], file=sys.stderr, flush=True)
                 continue
-        command = _inference_command(video, config, pt_path, soma_assets, device)
-        code, peak = _run_with_logging(
-            command, cwd=repo_root, env=environment, log_path=log_path, device=device
-        )
-        seconds = time.perf_counter() - started
-        record["inference_seconds"] = round(seconds, 2)
-        record["sampled_gpu_memory_mib"] = peak
-        record["log"] = f"motion/{video.stem}.log"
-        if code != 0:
-            record["status"] = "failed"
-            record["error"] = f"推理进程退出码 {code}，详见 {log_path}"
-            failed = True
-            records.append(record)
-            print(record["error"], file=sys.stderr, flush=True)
-            continue
+            try:
+                metadata = _pt_metadata(pt_path)
+            except ValueError as exc:
+                record["status"] = "failed"
+                record["error"] = str(exc)
+                failed = True
+                records.append(record)
+                print(record["error"], file=sys.stderr, flush=True)
+                continue
+        else:
+            record["inference_seconds"] = 0.0
+            record["sampled_gpu_memory_mib"] = None
+
+        record.update(metadata)
+        record["camera_mode"] = camera_mode
+
         try:
-            record.update(_pt_metadata(pt_path))
-            record["camera_mode"] = camera_mode
-        except ValueError as exc:
+            if clip_geometry is None:
+                clip_geometry = _clip_geometry(soma_assets, device)
+            geometry, names, parents, indices = clip_geometry
+            result = load_result(pt_path)
+            payload, processed = build_clip_from_result(
+                result, geometry, names, parents, indices, label=video.name
+            )
+            clip_dir.mkdir(parents=True, exist_ok=True)
+            size = _write_json(clip_path, payload, compact=True)
+        except (OSError, ValueError, KeyError) as exc:
             record["status"] = "failed"
-            record["error"] = str(exc)
+            record["clip_status"] = "failed"
+            record["error"] = f"生成 clip.json 失败：{exc}"
             failed = True
             records.append(record)
             print(record["error"], file=sys.stderr, flush=True)
             continue
-        record["status"] = "generated"
+
+        record["status"] = "generated" if needs_inference else "converted"
+        record["clip_status"] = "generated"
+        record["clip_bytes"] = size
         records.append(record)
+        print(f"已生成 clip：{clip_path}", flush=True)
 
     index = {
         "format": INDEX_FORMAT,
@@ -748,11 +1019,16 @@ def build_parser():
     root = _repo_root()
     parser = ChineseParser(description="把视频批量转成 Motion 结果，并按需导出 Unity 姿态 JSON")
     commands = parser.add_subparsers(dest="command", required=True, title="子命令")
-    run = commands.add_parser("run", help="推理并生成 .pt", description="推理并生成 .pt")
+    run = commands.add_parser(
+        "run", help="推理并生成 .pt 与 clip.json", description="推理并生成 .pt 与 clip.json"
+    )
     export = commands.add_parser(
         "export", help="从 .pt 导出 JSON", description="从已有 .pt 导出概览和逐帧 JSON"
     )
-    for sub in (run, export):
+    clip = commands.add_parser(
+        "clip", help="从 .pt 导出 Unity Clip 数据", description="从已有 .pt 导出 Unity 烘焙用 clip.json"
+    )
+    for sub in (run, export, clip):
         sub.add_argument("--job", required=True, type=Path, help="包含 mp4 的作业目录")
         sub.add_argument("--videos", nargs="+", help="只处理指定视频（文件名或 stem）")
         sub.add_argument("--device", default="cuda", help="推理或几何设备")
@@ -762,7 +1038,7 @@ def build_parser():
             default=root / "assets/soma",
             help="SOMA 资产目录",
         )
-    run.add_argument("--force", action="store_true", help="忽略已有 .pt，重新推理")
+    run.add_argument("--force", action="store_true", help="忽略已有产物，重新推理并生成 clip.json")
     run.add_argument(
         "--force-config", action="store_true", help="重新生成作业配置"
     )
@@ -777,6 +1053,12 @@ def build_parser():
     )
     export.add_argument(
         "-o", "--output-root", type=Path, help="JSON 输出根目录，默认 <job>/json"
+    )
+    clip.add_argument(
+        "--postprocess", action="store_true", help="导出前执行接触/IK 修正（不重新推理）"
+    )
+    clip.add_argument(
+        "-o", "--output-root", type=Path, help="clip 输出根目录，默认 <job>/clip"
     )
     return parser
 
@@ -795,6 +1077,21 @@ def main(argv=None):
                 camera_mode=args.camera_mode,
                 soma_assets=args.soma_assets,
             )
+        if args.command == "clip":
+            entries = export_clip_job(
+                args.job,
+                videos=args.videos,
+                device=args.device,
+                postprocess=args.postprocess,
+                soma_assets=args.soma_assets,
+                output_root=args.output_root,
+            )
+            total = sum(entry["bytes"] for entry in entries)
+            print(
+                f"已生成 {len(entries)} 个 clip.json，共 {total / 1024**2:.1f} MiB。",
+                flush=True,
+            )
+            return 0
         overview = export_job(
             args.job,
             videos=args.videos,

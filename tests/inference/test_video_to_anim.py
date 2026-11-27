@@ -4,10 +4,13 @@ import numpy as np
 import pytest
 
 from gem.inference.video_to_anim import (
+    _clip_is_current,
+    build_clip_payload,
     build_frame_document,
     build_job_config,
     build_overview,
     convert_frame,
+    convert_world_frame,
     discover_videos,
     merge_overview_entries,
     select_motion_parameters,
@@ -89,6 +92,65 @@ def test_overview_totals():
     assert overview["format"] == "gemx_video_to_anim_job_v1"
     assert overview["totals"] == {"videos": 2, "frames": 5, "json_bytes": 30}
     assert overview["protocol"]["joint_count"] == 77
+
+
+def test_convert_world_frame_flips_z_only():
+    posed = _transforms(head_y=1.6, hip_y=1.0, depth=0.0, head_depth=-0.5)
+    reference = _transforms(head_y=0.6, hip_y=0.0, depth=0.0, head_depth=0.0)
+    converted = convert_world_frame(posed, reference)
+
+    assert converted["posed_world_position"].shape == (77, 3)
+    # Y 不变，Z 翻转。
+    assert np.allclose(converted["posed_world_position"][0], [0.0, 1.0, 0.0])
+    assert np.allclose(converted["posed_world_position"][1], [0.0, 1.6, 0.5])
+    assert np.allclose(converted["reference_world_position"][1], [0.0, 0.6, 0.0])
+    assert np.allclose(converted["hips_world_position"], [0.0, 1.0, 0.0])
+    assert np.allclose(converted["posed_world_rotation"][0], [0.0, 0.0, 0.0, 1.0])
+
+
+def test_build_clip_payload_shapes_and_source():
+    identity = np.tile([0.0, 0.0, 0.0, 1.0], (77, 1))
+    posed = np.tile(identity, (2, 1, 1))
+    hips = np.array([[0.0, 1.0, 0.0], [0.0, 1.1, 0.2]])
+    reference_positions = {
+        name: np.array([0.0, 1.0 if name == "Hips" else 0.5, 0.0])
+        for name in ("Hips", "Head", "LeftLeg", "RightLeg")
+    }
+    source = {"video": "a.mp4", "model": "motion.ckpt", "postprocessed": True}
+    payload = build_clip_payload(
+        identity, posed, hips, reference_positions, NAMES, PARENTS, 30.0, source
+    )
+    assert payload["format"] == "gemx_unity_anim_clip_v1"
+    assert payload["frame_count"] == 2
+    assert len(payload["reference_world_rotations"]) == 77 * 4
+    assert len(payload["posed_world_rotations"]) == 2 * 77 * 4
+    assert len(payload["hips_world_positions"]) == 6
+    assert set(payload["reference_positions"]) == {"Hips", "Head", "LeftLeg", "RightLeg"}
+    assert payload["source"] == source
+
+
+def test_build_clip_payload_rejects_bad_quaternion():
+    identity = np.tile([0.0, 0.0, 0.0, 1.0], (77, 1))
+    posed = np.tile(identity, (1, 1, 1))
+    posed[0, 0] *= 2.0
+    hips = np.zeros((1, 3))
+    positions = {name: np.zeros(3) for name in ("Hips", "Head", "LeftLeg", "RightLeg")}
+    with pytest.raises(ValueError, match="归一化"):
+        build_clip_payload(identity, posed, hips, positions, NAMES, PARENTS, 30.0, {})
+
+
+def test_clip_is_current_checks_format(tmp_path):
+    path = tmp_path / "a.clip.json"
+    assert not _clip_is_current(path)
+
+    path.write_text("not json", encoding="utf-8")
+    assert not _clip_is_current(path)
+
+    path.write_text(json.dumps({"format": "other"}), encoding="utf-8")
+    assert not _clip_is_current(path)
+
+    path.write_text(json.dumps({"format": "gemx_unity_anim_clip_v1"}), encoding="utf-8")
+    assert _clip_is_current(path)
 
 
 def test_merge_overview_entries_keeps_previous_and_overrides():
